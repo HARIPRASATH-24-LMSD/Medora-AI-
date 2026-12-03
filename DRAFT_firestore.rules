@@ -1,0 +1,941 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global Safety Net (Default Deny)
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // -------------------------------------------------------------------------
+    // Global Hardened Primitives
+    // -------------------------------------------------------------------------
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isElderOwner(elderId) {
+      return isSignedIn() && request.auth.uid == elderId;
+    }
+
+    function familyLinkPath(elderId) {
+      return /databases/$(database)/documents/familyLinks/$(elderId + '_' + request.auth.uid);
+    }
+
+    function isActiveFamily(elderId) {
+      return isSignedIn()
+        && exists(familyLinkPath(elderId))
+        && get(familyLinkPath(elderId)).data.status == 'active'
+        && get(familyLinkPath(elderId)).data.familyUid == request.auth.uid;
+    }
+
+    function canAccessElderData(elderId) {
+      return isElderOwner(elderId) || isActiveFamily(elderId);
+    }
+
+    function canWriteElderData(elderId) {
+      return isVerifiedUser() && (request.auth.uid == elderId || isActiveFamily(elderId));
+    }
+
+    // -------------------------------------------------------------------------
+    // Entity Validation Helpers (Blueprint Enforcement)
+    // -------------------------------------------------------------------------
+    function isValidUserProfile(data, userId) {
+      return data.keys().hasAll([
+          'uid', 'name', 'email', 'role', 'language',
+          'ttsEnabled', 'ttsVoice', 'theme', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'uid', 'name', 'email', 'role', 'language',
+          'ttsEnabled', 'ttsVoice', 'theme', 'phone', 'activeElderId',
+          'createdAt', 'updatedAt'
+        ])
+        && data.uid is string && data.uid == userId && isValidId(data.uid)
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 100
+        && data.email is string && data.email.size() <= 150
+        && data.role in ['elder', 'family']
+        && data.language in ['ta', 'en']
+        && data.ttsEnabled is bool
+        && data.ttsVoice in ['Kore', 'Puck', 'Charon', 'Fenrir', 'Zephyr']
+        && data.theme in ['light', 'dark']
+        && (!('phone' in data) || (data.phone is string && data.phone.size() <= 40))
+        && (!('activeElderId' in data) || (data.activeElderId is string && data.activeElderId.size() <= 128))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidElderWorkspace(data, elderId) {
+      return data.keys().hasAll([
+          'elderId', 'elderName', 'language', 'waterTargetMl', 'mealSchedule',
+          'bpSysMax', 'bpDiaMax', 'bpSysMin', 'sugarMaxMgDl', 'sugarMinMgDl',
+          'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'elderId', 'elderName', 'language', 'waterTargetMl', 'mealSchedule',
+          'bpSysMax', 'bpDiaMax', 'bpSysMin', 'sugarMaxMgDl', 'sugarMinMgDl',
+          'createdAt', 'updatedAt'
+        ])
+        && data.elderId is string && data.elderId == elderId && isValidId(data.elderId)
+        && data.elderName is string && data.elderName.size() >= 1 && data.elderName.size() <= 100
+        && data.language in ['ta', 'en']
+        && data.waterTargetMl is number && data.waterTargetMl >= 250 && data.waterTargetMl <= 6000
+        && data.mealSchedule is list && data.mealSchedule.size() >= 1 && data.mealSchedule.size() <= 10
+        && data.mealSchedule[0] is string && data.mealSchedule[0].size() <= 80
+        && data.bpSysMax is number && data.bpSysMax >= 100 && data.bpSysMax <= 260
+        && data.bpDiaMax is number && data.bpDiaMax >= 60 && data.bpDiaMax <= 160
+        && data.bpSysMin is number && data.bpSysMin >= 60 && data.bpSysMin <= 120
+        && data.sugarMaxMgDl is number && data.sugarMaxMgDl >= 100 && data.sugarMaxMgDl <= 600
+        && data.sugarMinMgDl is number && data.sugarMinMgDl >= 40 && data.sugarMinMgDl <= 100
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidInvite(data, inviteCode) {
+      return data.keys().hasAll([
+          'code', 'elderId', 'elderName', 'status',
+          'usedByUid', 'usedByName', 'usedAt', 'expiresAt',
+          'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'code', 'elderId', 'elderName', 'status',
+          'usedByUid', 'usedByName', 'usedAt', 'expiresAt',
+          'createdAt', 'updatedAt'
+        ])
+        && data.code is string && data.code == inviteCode && data.code.matches('^[A-Z0-9_\\-]{6,24}$')
+        && data.elderId is string && isValidId(data.elderId)
+        && data.elderName is string && data.elderName.size() >= 1 && data.elderName.size() <= 100
+        && data.status in ['active', 'used', 'revoked']
+        && data.usedByUid is string && data.usedByUid.size() <= 128
+        && data.usedByName is string && data.usedByName.size() <= 100
+        && data.usedAt is timestamp
+        && data.expiresAt is timestamp
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidFamilyLink(data, linkId) {
+      return data.keys().hasAll([
+          'elderId', 'elderName', 'familyUid', 'familyName', 'familyEmail',
+          'relationship', 'inviteCode', 'status', 'permissions',
+          'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'elderId', 'elderName', 'familyUid', 'familyName', 'familyEmail',
+          'relationship', 'inviteCode', 'status', 'permissions',
+          'createdAt', 'updatedAt'
+        ])
+        && data.elderId is string && isValidId(data.elderId)
+        && data.elderName is string && data.elderName.size() >= 1 && data.elderName.size() <= 100
+        && data.familyUid is string && isValidId(data.familyUid)
+        && linkId == (data.elderId + '_' + data.familyUid)
+        && data.familyName is string && data.familyName.size() >= 1 && data.familyName.size() <= 100
+        && data.familyEmail is string && data.familyEmail.size() <= 150
+        && data.relationship is string && data.relationship.size() >= 1 && data.relationship.size() <= 60
+        && data.inviteCode is string && data.inviteCode.size() >= 6 && data.inviteCode.size() <= 32
+        && data.status in ['active', 'revoked']
+        && data.permissions in ['full', 'view_and_remind']
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidMedicine(data, elderId) {
+      return data.keys().hasAll([
+          'elderId', 'name', 'dosage', 'scheduleTimes', 'notes', 'active',
+          'createdBy', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'elderId', 'name', 'dosage', 'scheduleTimes', 'notes', 'active',
+          'createdBy', 'createdAt', 'updatedAt'
+        ])
+        && data.elderId is string && data.elderId == elderId && isValidId(data.elderId)
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 120
+        && data.dosage is string && data.dosage.size() >= 1 && data.dosage.size() <= 80
+        && data.scheduleTimes is list && data.scheduleTimes.size() >= 1 && data.scheduleTimes.size() <= 8
+        && data.scheduleTimes[0] is string && data.scheduleTimes[0].size() >= 1 && data.scheduleTimes[0].size() <= 20
+        && data.notes is string && data.notes.size() <= 300
+        && data.active is bool
+        && data.createdBy is string && isValidId(data.createdBy)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidMedicineLog(data, elderId) {
+      return data.keys().hasAll([
+          'elderId', 'medicineId', 'medicineName', 'scheduledTime', 'dateStr',
+          'status', 'takenAtLabel', 'recordedBy', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'elderId', 'medicineId', 'medicineName', 'scheduledTime', 'dateStr',
+          'status', 'takenAtLabel', 'recordedBy', 'createdAt', 'updatedAt'
+        ])
+        && data.elderId is string && data.elderId == elderId && isValidId(data.elderId)
+        && data.medicineId is string && isValidId(data.medicineId)
+        && data.medicineName is string && data.medicineName.size() >= 1 && data.medicineName.size() <= 120
+        && data.scheduledTime is string && data.scheduledTime.size() >= 1 && data.scheduledTime.size() <= 20
+        && data.dateStr is string && data.dateStr.size() >= 8 && data.dateStr.size() <= 20
+        && data.status in ['taken', 'missed', 'skipped']
+        && data.takenAtLabel is string && data.takenAtLabel.size() <= 40
+        && data.recordedBy is string && isValidId(data.recordedBy)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidAppointment(data, elderId) {
+      return data.keys().hasAll([
+          'elderId', 'doctorName', 'specialty', 'dateStr', 'timeStr',
+          'location', 'notes', 'status', 'createdBy', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'elderId', 'doctorName', 'specialty', 'dateStr', 'timeStr',
+          'location', 'notes', 'status', 'createdBy', 'createdAt', 'updatedAt'
+        ])
+        && data.elderId is string && data.elderId == elderId && isValidId(data.elderId)
+        && data.doctorName is string && data.doctorName.size() >= 1 && data.doctorName.size() <= 120
+        && data.specialty is string && data.specialty.size() <= 100
+        && data.dateStr is string && data.dateStr.size() >= 8 && data.dateStr.size() <= 20
+        && data.timeStr is string && data.timeStr.size() >= 1 && data.timeStr.size() <= 20
+        && data.location is string && data.location.size() <= 200
+        && data.notes is string && data.notes.size() <= 400
+        && data.status in ['upcoming', 'completed', 'cancelled']
+        && data.createdBy is string && isValidId(data.createdBy)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidHealthRecord(data, elderId) {
+      return data.keys().hasAll([
+          'elderId', 'type', 'systolic', 'diastolic', 'pulse', 'sugarMgDl',
+          'mealContext', 'isAlert', 'alertReason', 'recordedAtLabel',
+          'notes', 'recordedBy', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'elderId', 'type', 'systolic', 'diastolic', 'pulse', 'sugarMgDl',
+          'mealContext', 'isAlert', 'alertReason', 'recordedAtLabel',
+          'notes', 'recordedBy', 'createdAt', 'updatedAt'
+        ])
+        && data.elderId is string && data.elderId == elderId && isValidId(data.elderId)
+        && data.type in ['bp', 'sugar', 'heart_rate']
+        && data.systolic is number && data.systolic >= 0 && data.systolic <= 350
+        && data.diastolic is number && data.diastolic >= 0 && data.diastolic <= 250
+        && data.pulse is number && data.pulse >= 0 && data.pulse <= 260
+        && data.sugarMgDl is number && data.sugarMgDl >= 0 && data.sugarMgDl <= 900
+        && data.mealContext in ['fasting', 'post_meal', 'random', 'none']
+        && data.isAlert is bool
+        && data.alertReason is string && data.alertReason.size() <= 240
+        && data.recordedAtLabel is string && data.recordedAtLabel.size() <= 40
+        && data.notes is string && data.notes.size() <= 300
+        && data.recordedBy is string && isValidId(data.recordedBy)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidWellnessLog(data, elderId) {
+      return data.keys().hasAll([
+          'elderId', 'category', 'dateStr', 'waterMl', 'mealType',
+          'description', 'reminderTime', 'completed', 'recordedBy',
+          'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'elderId', 'category', 'dateStr', 'waterMl', 'mealType',
+          'description', 'reminderTime', 'completed', 'recordedBy',
+          'createdAt', 'updatedAt'
+        ])
+        && data.elderId is string && data.elderId == elderId && isValidId(data.elderId)
+        && data.category in ['water', 'meal', 'reminder']
+        && data.dateStr is string && data.dateStr.size() >= 8 && data.dateStr.size() <= 20
+        && data.waterMl is number && data.waterMl >= 0 && data.waterMl <= 3000
+        && data.mealType in ['breakfast', 'lunch', 'dinner', 'snack', 'none']
+        && data.description is string && data.description.size() <= 240
+        && data.reminderTime is string && data.reminderTime.size() <= 20
+        && data.completed is bool
+        && data.recordedBy is string && isValidId(data.recordedBy)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidEmergencyContact(data, elderId) {
+      return data.keys().hasAll([
+          'elderId', 'name', 'relationship', 'phone', 'isPrimary',
+          'createdBy', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'elderId', 'name', 'relationship', 'phone', 'isPrimary',
+          'createdBy', 'createdAt', 'updatedAt'
+        ])
+        && data.elderId is string && data.elderId == elderId && isValidId(data.elderId)
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 100
+        && data.relationship is string && data.relationship.size() >= 1 && data.relationship.size() <= 60
+        && data.phone is string && data.phone.size() >= 3 && data.phone.size() <= 40
+        && data.isPrimary is bool
+        && data.createdBy is string && isValidId(data.createdBy)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidEmergencyAlert(data, elderId) {
+      return data.keys().hasAll([
+          'elderId', 'severity', 'message', 'triggeredByUid', 'triggeredByName',
+          'status', 'acknowledgedBy', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'elderId', 'severity', 'message', 'triggeredByUid', 'triggeredByName',
+          'status', 'acknowledgedBy', 'createdAt', 'updatedAt'
+        ])
+        && data.elderId is string && data.elderId == elderId && isValidId(data.elderId)
+        && data.severity in ['sos', 'health_warning', 'missed_dose']
+        && data.message is string && data.message.size() >= 1 && data.message.size() <= 400
+        && data.triggeredByUid is string && isValidId(data.triggeredByUid)
+        && data.triggeredByName is string && data.triggeredByName.size() >= 1 && data.triggeredByName.size() <= 100
+        && data.status in ['active', 'acknowledged', 'resolved']
+        && data.acknowledgedBy is string && data.acknowledgedBy.size() <= 100
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidFamilyMessage(data, elderId) {
+      return data.keys().hasAll([
+          'elderId', 'senderUid', 'senderName', 'senderRole', 'recipientLabel',
+          'text', 'channel', 'readByFamily', 'readByElder', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'elderId', 'senderUid', 'senderName', 'senderRole', 'recipientLabel',
+          'text', 'channel', 'readByFamily', 'readByElder', 'createdAt', 'updatedAt'
+        ])
+        && data.elderId is string && data.elderId == elderId && isValidId(data.elderId)
+        && data.senderUid is string && isValidId(data.senderUid)
+        && data.senderName is string && data.senderName.size() >= 1 && data.senderName.size() <= 100
+        && data.senderRole in ['elder', 'family']
+        && data.recipientLabel is string && data.recipientLabel.size() <= 100
+        && data.text is string && data.text.size() >= 1 && data.text.size() <= 1000
+        && data.channel in ['in_app', 'voice_command']
+        && data.readByFamily is bool
+        && data.readByElder is bool
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidNotification(data, elderId) {
+      return data.keys().hasAll([
+          'elderId', 'title', 'body', 'category', 'isRead', 'targetRole',
+          'createdBy', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'elderId', 'title', 'body', 'category', 'isRead', 'targetRole',
+          'createdBy', 'createdAt', 'updatedAt'
+        ])
+        && data.elderId is string && data.elderId == elderId && isValidId(data.elderId)
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 140
+        && data.body is string && data.body.size() >= 1 && data.body.size() <= 400
+        && data.category in ['medicine', 'water', 'meal', 'appointment', 'health', 'sos', 'family']
+        && data.isRead is bool
+        && data.targetRole in ['all', 'elder', 'family']
+        && data.createdBy is string && isValidId(data.createdBy)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidChatMessage(data, elderId) {
+      return data.keys().hasAll([
+          'elderId', 'authorUid', 'role', 'text', 'language', 'actionSummary',
+          'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'elderId', 'authorUid', 'role', 'text', 'language', 'actionSummary',
+          'createdAt', 'updatedAt'
+        ])
+        && data.elderId is string && data.elderId == elderId && isValidId(data.elderId)
+        && data.authorUid is string && isValidId(data.authorUid)
+        && data.role in ['user', 'assistant']
+        && data.text is string && data.text.size() >= 1 && data.text.size() <= 4000
+        && data.language in ['ta', 'en']
+        && data.actionSummary is string && data.actionSummary.size() <= 300
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidAgentTask(data, elderId) {
+      return data.keys().hasAll([
+          'elderId', 'objective', 'triggerSource', 'status', 'currentStep',
+          'primaryAgent', 'involvedAgents', 'toolCallSummaries', 'handoffSummaries',
+          'resultSummary', 'errorMessage', 'dedupeKey', 'createdBy', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'elderId', 'objective', 'triggerSource', 'status', 'currentStep',
+          'primaryAgent', 'involvedAgents', 'toolCallSummaries', 'handoffSummaries',
+          'resultSummary', 'errorMessage', 'dedupeKey', 'createdBy', 'createdAt', 'updatedAt'
+        ])
+        && data.elderId is string && data.elderId == elderId && isValidId(data.elderId)
+        && data.objective is string && data.objective.size() >= 1 && data.objective.size() <= 300
+        && data.triggerSource in [
+          'user_request', 'voice', 'event_medicine', 'event_health',
+          'event_appointment', 'event_sos', 'event_caregiver', 'scheduler'
+        ]
+        && data.status in ['planning', 'executing', 'awaiting_approval', 'completed', 'failed']
+        && data.currentStep is string && data.currentStep.size() <= 120
+        && data.primaryAgent is string && data.primaryAgent.size() >= 1 && data.primaryAgent.size() <= 60
+        && data.involvedAgents is list && data.involvedAgents.size() >= 1 && data.involvedAgents.size() <= 8
+        && data.involvedAgents[0] is string && data.involvedAgents[0].size() <= 60
+        && data.toolCallSummaries is list && data.toolCallSummaries.size() <= 20
+        && (data.toolCallSummaries.size() == 0 || (data.toolCallSummaries[0] is string && data.toolCallSummaries[0].size() <= 300))
+        && data.handoffSummaries is list && data.handoffSummaries.size() <= 10
+        && (data.handoffSummaries.size() == 0 || (data.handoffSummaries[0] is string && data.handoffSummaries[0].size() <= 300))
+        && data.resultSummary is string && data.resultSummary.size() <= 1000
+        && data.errorMessage is string && data.errorMessage.size() <= 400
+        && data.dedupeKey is string && data.dedupeKey.size() <= 120
+        && data.createdBy is string && isValidId(data.createdBy)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidAgentApproval(data, elderId) {
+      return data.keys().hasAll([
+          'elderId', 'taskId', 'agentId', 'toolName', 'actionTitle', 'actionSummary',
+          'targetLabel', 'scheduledDate', 'scheduledTime', 'riskLevel', 'status',
+          'decidedBy', 'executionNote', 'createdBy', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'elderId', 'taskId', 'agentId', 'toolName', 'actionTitle', 'actionSummary',
+          'targetLabel', 'scheduledDate', 'scheduledTime', 'riskLevel', 'status',
+          'decidedBy', 'executionNote', 'createdBy', 'createdAt', 'updatedAt'
+        ])
+        && data.elderId is string && data.elderId == elderId && isValidId(data.elderId)
+        && data.taskId is string && isValidId(data.taskId)
+        && data.agentId is string && data.agentId.size() >= 1 && data.agentId.size() <= 60
+        && data.toolName is string && data.toolName.size() >= 1 && data.toolName.size() <= 80
+        && data.actionTitle is string && data.actionTitle.size() >= 1 && data.actionTitle.size() <= 120
+        && data.actionSummary is string && data.actionSummary.size() >= 1 && data.actionSummary.size() <= 400
+        && data.targetLabel is string && data.targetLabel.size() <= 120
+        && data.scheduledDate is string && data.scheduledDate.size() <= 20
+        && data.scheduledTime is string && data.scheduledTime.size() <= 20
+        && data.riskLevel in ['medium', 'high', 'critical']
+        && data.status in ['pending', 'approved', 'rejected', 'executed']
+        && data.decidedBy is string && data.decidedBy.size() <= 128
+        && data.executionNote is string && data.executionNote.size() <= 400
+        && data.createdBy is string && isValidId(data.createdBy)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidCaregiverTask(data, elderId) {
+      return data.keys().hasAll([
+          'elderId', 'title', 'description', 'priority', 'category', 'status',
+          'sourceAgent', 'assignedTo', 'dedupeKey', 'createdBy', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'elderId', 'title', 'description', 'priority', 'category', 'status',
+          'sourceAgent', 'assignedTo', 'dedupeKey', 'createdBy', 'createdAt', 'updatedAt'
+        ])
+        && data.elderId is string && data.elderId == elderId && isValidId(data.elderId)
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 140
+        && data.description is string && data.description.size() <= 400
+        && data.priority in ['normal', 'high', 'urgent']
+        && data.category in ['medicine', 'health', 'appointment', 'caregiver']
+        && data.status in ['pending', 'in_progress', 'completed']
+        && data.sourceAgent is string && data.sourceAgent.size() >= 1 && data.sourceAgent.size() <= 60
+        && data.assignedTo is string && data.assignedTo.size() <= 100
+        && data.dedupeKey is string && data.dedupeKey.size() <= 120
+        && data.createdBy is string && isValidId(data.createdBy)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidAuditLog(data, elderId) {
+      return data.keys().hasAll([
+          'elderId', 'taskId', 'agentId', 'actionType', 'toolName',
+          'outcome', 'details', 'actorUid', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'elderId', 'taskId', 'agentId', 'actionType', 'toolName',
+          'outcome', 'details', 'actorUid', 'createdAt', 'updatedAt'
+        ])
+        && data.elderId is string && data.elderId == elderId && isValidId(data.elderId)
+        && data.taskId is string && data.taskId.size() <= 128
+        && data.agentId is string && data.agentId.size() >= 1 && data.agentId.size() <= 60
+        && data.actionType in [
+          'intent_analysis', 'task_plan', 'tool_call', 'handoff',
+          'verification', 'retry', 'approval', 'error', 'scheduler_event'
+        ]
+        && data.toolName is string && data.toolName.size() <= 80
+        && data.outcome in ['success', 'blocked', 'failed', 'pending_approval', 'retried']
+        && data.details is string && data.details.size() >= 1 && data.details.size() <= 500
+        && data.actorUid is string && isValidId(data.actorUid)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    // -------------------------------------------------------------------------
+    // /users/{userId} — Strict PII Isolation
+    // -------------------------------------------------------------------------
+    match /users/{userId} {
+      allow get: if isSignedIn() && isValidId(userId) && request.auth.uid == userId;
+      allow list: if false;
+      allow create: if isVerifiedUser()
+        && isValidId(userId)
+        && request.auth.uid == userId
+        && isValidUserProfile(incoming(), userId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerifiedUser()
+        && isValidId(userId)
+        && request.auth.uid == userId
+        && isValidUserProfile(incoming(), userId)
+        && incoming().uid == existing().uid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'name', 'language', 'ttsEnabled', 'ttsVoice', 'theme',
+            'phone', 'activeElderId', 'role', 'updatedAt'
+          ])
+        );
+      allow delete: if false;
+    }
+
+    // -------------------------------------------------------------------------
+    // /invites/{inviteCode} — Single-Use Expiring Invite Codes
+    // -------------------------------------------------------------------------
+    match /invites/{inviteCode} {
+      allow get: if isSignedIn() && isValidId(inviteCode);
+      allow list: if isSignedIn() && existing().elderId == request.auth.uid;
+      allow create: if isVerifiedUser()
+        && isValidId(inviteCode)
+        && isValidInvite(incoming(), inviteCode)
+        && incoming().elderId == request.auth.uid
+        && incoming().status == 'active'
+        && incoming().usedByUid == ''
+        && incoming().usedByName == ''
+        && incoming().expiresAt > request.time
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && exists(/databases/$(database)/documents/elders/$(request.auth.uid));
+      allow update: if isVerifiedUser()
+        && isValidId(inviteCode)
+        && isValidInvite(incoming(), inviteCode)
+        && existing().status == 'active'
+        && incoming().code == existing().code
+        && incoming().elderId == existing().elderId
+        && incoming().elderName == existing().elderName
+        && incoming().expiresAt == existing().expiresAt
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          // Action: Elder revokes active invite
+          (
+            existing().elderId == request.auth.uid
+            && incoming().status == 'revoked'
+            && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])
+          )
+          ||
+          // Action: Family member redeems active invite atomically with FamilyLink creation
+          (
+            request.auth.uid != existing().elderId
+            && existing().expiresAt > request.time
+            && incoming().status == 'used'
+            && incoming().usedByUid == request.auth.uid
+            && incoming().usedByName.size() >= 1
+            && incoming().usedAt == request.time
+            && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'usedByUid', 'usedByName', 'usedAt', 'updatedAt'])
+            && existsAfter(/databases/$(database)/documents/familyLinks/$(existing().elderId + '_' + request.auth.uid))
+          )
+        );
+      allow delete: if isVerifiedUser() && isValidId(inviteCode) && existing().elderId == request.auth.uid;
+    }
+
+    // -------------------------------------------------------------------------
+    // /familyLinks/{linkId} — Verified Elder <-> Family Caregiver Links
+    // -------------------------------------------------------------------------
+    match /familyLinks/{linkId} {
+      allow get: if isSignedIn() && isValidId(linkId)
+        && (
+          (resource == null && (linkId.matches('^' + request.auth.uid + '_.*$') || linkId.matches('^.*_' + request.auth.uid + '$')))
+          || (resource != null && (existing().elderId == request.auth.uid || existing().familyUid == request.auth.uid))
+        );
+      allow list: if isSignedIn()
+        && (existing().elderId == request.auth.uid || existing().familyUid == request.auth.uid);
+      allow create: if isVerifiedUser()
+        && isValidId(linkId)
+        && isValidFamilyLink(incoming(), linkId)
+        && incoming().familyUid == request.auth.uid
+        && incoming().elderId != request.auth.uid
+        && incoming().status == 'active'
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && exists(/databases/$(database)/documents/elders/$(incoming().elderId))
+        && exists(/databases/$(database)/documents/invites/$(incoming().inviteCode))
+        && get(/databases/$(database)/documents/invites/$(incoming().inviteCode)).data.status == 'active'
+        && get(/databases/$(database)/documents/invites/$(incoming().inviteCode)).data.elderId == incoming().elderId
+        && get(/databases/$(database)/documents/invites/$(incoming().inviteCode)).data.expiresAt > request.time
+        && getAfter(/databases/$(database)/documents/invites/$(incoming().inviteCode)).data.status == 'used'
+        && getAfter(/databases/$(database)/documents/invites/$(incoming().inviteCode)).data.usedByUid == request.auth.uid;
+      allow update: if isVerifiedUser()
+        && isValidId(linkId)
+        && isValidFamilyLink(incoming(), linkId)
+        && existing().elderId == request.auth.uid
+        && incoming().elderId == existing().elderId
+        && incoming().familyUid == existing().familyUid
+        && incoming().inviteCode == existing().inviteCode
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'permissions', 'updatedAt']);
+      allow delete: if isVerifiedUser() && isValidId(linkId)
+        && (existing().elderId == request.auth.uid || existing().familyUid == request.auth.uid);
+    }
+
+    // -------------------------------------------------------------------------
+    // /elders/{elderId} — Elder Workspace & Subcollections (Master Gate RBAC)
+    // -------------------------------------------------------------------------
+    match /elders/{elderId} {
+      allow get: if isValidId(elderId) && canAccessElderData(elderId);
+      allow list: if isSignedIn() && existing().elderId == request.auth.uid;
+      allow create: if isVerifiedUser()
+        && isValidId(elderId)
+        && request.auth.uid == elderId
+        && isValidElderWorkspace(incoming(), elderId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(elderId)
+        && canWriteElderData(elderId)
+        && isValidElderWorkspace(incoming(), elderId)
+        && incoming().elderId == existing().elderId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          // Elder updates profile/thresholds/targets
+          (
+            request.auth.uid == elderId
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'elderName', 'language', 'waterTargetMl', 'mealSchedule',
+              'bpSysMax', 'bpDiaMax', 'bpSysMin', 'sugarMaxMgDl', 'sugarMinMgDl', 'updatedAt'
+            ])
+          )
+          ||
+          // Active caregiver updates thresholds or daily care targets
+          (
+            isActiveFamily(elderId)
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'waterTargetMl', 'mealSchedule',
+              'bpSysMax', 'bpDiaMax', 'bpSysMin', 'sugarMaxMgDl', 'sugarMinMgDl', 'updatedAt'
+            ])
+          )
+        );
+      allow delete: if false;
+
+      // Subcollection: Medicines
+      match /medicines/{medicineId} {
+        allow get: if isValidId(elderId) && isValidId(medicineId) && canAccessElderData(elderId);
+        allow list: if existing().elderId == elderId && canAccessElderData(elderId);
+        allow create: if isValidId(elderId) && isValidId(medicineId)
+          && canWriteElderData(elderId)
+          && isValidMedicine(incoming(), elderId)
+          && incoming().createdBy == request.auth.uid
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+        allow update: if isValidId(elderId) && isValidId(medicineId)
+          && canWriteElderData(elderId)
+          && isValidMedicine(incoming(), elderId)
+          && incoming().elderId == existing().elderId
+          && incoming().createdBy == existing().createdBy
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'name', 'dosage', 'scheduleTimes', 'notes', 'active', 'updatedAt'
+          ]);
+        allow delete: if isValidId(elderId) && isValidId(medicineId) && canWriteElderData(elderId);
+      }
+
+      // Subcollection: Medicine Logs
+      match /medicineLogs/{logId} {
+        allow get: if isValidId(elderId) && isValidId(logId) && canAccessElderData(elderId);
+        allow list: if existing().elderId == elderId && canAccessElderData(elderId);
+        allow create: if isValidId(elderId) && isValidId(logId)
+          && canWriteElderData(elderId)
+          && isValidMedicineLog(incoming(), elderId)
+          && incoming().recordedBy == request.auth.uid
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+        allow update: if isValidId(elderId) && isValidId(logId)
+          && canWriteElderData(elderId)
+          && isValidMedicineLog(incoming(), elderId)
+          && incoming().elderId == existing().elderId
+          && incoming().medicineId == existing().medicineId
+          && incoming().recordedBy == existing().recordedBy
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'takenAtLabel', 'updatedAt']);
+        allow delete: if isValidId(elderId) && isValidId(logId) && canWriteElderData(elderId);
+      }
+
+      // Subcollection: Appointments
+      match /appointments/{appointmentId} {
+        allow get: if isValidId(elderId) && isValidId(appointmentId) && canAccessElderData(elderId);
+        allow list: if existing().elderId == elderId && canAccessElderData(elderId);
+        allow create: if isValidId(elderId) && isValidId(appointmentId)
+          && canWriteElderData(elderId)
+          && isValidAppointment(incoming(), elderId)
+          && incoming().createdBy == request.auth.uid
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+        allow update: if isValidId(elderId) && isValidId(appointmentId)
+          && canWriteElderData(elderId)
+          && isValidAppointment(incoming(), elderId)
+          && existing().status != 'cancelled'
+          && incoming().elderId == existing().elderId
+          && incoming().createdBy == existing().createdBy
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'doctorName', 'specialty', 'dateStr', 'timeStr', 'location', 'notes', 'status', 'updatedAt'
+          ]);
+        allow delete: if isValidId(elderId) && isValidId(appointmentId) && canWriteElderData(elderId);
+      }
+
+      // Subcollection: Health Records
+      match /healthRecords/{recordId} {
+        allow get: if isValidId(elderId) && isValidId(recordId) && canAccessElderData(elderId);
+        allow list: if existing().elderId == elderId && canAccessElderData(elderId);
+        allow create: if isValidId(elderId) && isValidId(recordId)
+          && canWriteElderData(elderId)
+          && isValidHealthRecord(incoming(), elderId)
+          && incoming().recordedBy == request.auth.uid
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+        allow update: if false;
+        allow delete: if isValidId(elderId) && isValidId(recordId) && canWriteElderData(elderId);
+      }
+
+      // Subcollection: Wellness Logs (Food, Water & Reminders)
+      match /wellnessLogs/{logId} {
+        allow get: if isValidId(elderId) && isValidId(logId) && canAccessElderData(elderId);
+        allow list: if existing().elderId == elderId && canAccessElderData(elderId);
+        allow create: if isValidId(elderId) && isValidId(logId)
+          && canWriteElderData(elderId)
+          && isValidWellnessLog(incoming(), elderId)
+          && incoming().recordedBy == request.auth.uid
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+        allow update: if isValidId(elderId) && isValidId(logId)
+          && canWriteElderData(elderId)
+          && isValidWellnessLog(incoming(), elderId)
+          && incoming().elderId == existing().elderId
+          && incoming().recordedBy == existing().recordedBy
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly(['completed', 'description', 'reminderTime', 'updatedAt']);
+        allow delete: if isValidId(elderId) && isValidId(logId) && canWriteElderData(elderId);
+      }
+
+      // Subcollection: Emergency Contacts
+      match /emergencyContacts/{contactId} {
+        allow get: if isValidId(elderId) && isValidId(contactId) && canAccessElderData(elderId);
+        allow list: if existing().elderId == elderId && canAccessElderData(elderId);
+        allow create: if isValidId(elderId) && isValidId(contactId)
+          && canWriteElderData(elderId)
+          && isValidEmergencyContact(incoming(), elderId)
+          && incoming().createdBy == request.auth.uid
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+        allow update: if isValidId(elderId) && isValidId(contactId)
+          && canWriteElderData(elderId)
+          && isValidEmergencyContact(incoming(), elderId)
+          && incoming().elderId == existing().elderId
+          && incoming().createdBy == existing().createdBy
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'relationship', 'phone', 'isPrimary', 'updatedAt']);
+        allow delete: if isValidId(elderId) && isValidId(contactId) && canWriteElderData(elderId);
+      }
+
+      // Subcollection: Emergency Alerts (Terminal State Locked on 'resolved')
+      match /emergencyAlerts/{alertId} {
+        allow get: if isValidId(elderId) && isValidId(alertId) && canAccessElderData(elderId);
+        allow list: if existing().elderId == elderId && canAccessElderData(elderId);
+        allow create: if isValidId(elderId) && isValidId(alertId)
+          && canWriteElderData(elderId)
+          && isValidEmergencyAlert(incoming(), elderId)
+          && incoming().triggeredByUid == request.auth.uid
+          && incoming().status == 'active'
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+        allow update: if isValidId(elderId) && isValidId(alertId)
+          && canWriteElderData(elderId)
+          && isValidEmergencyAlert(incoming(), elderId)
+          && existing().status != 'resolved'
+          && incoming().elderId == existing().elderId
+          && incoming().triggeredByUid == existing().triggeredByUid
+          && incoming().triggeredByName == existing().triggeredByName
+          && incoming().severity == existing().severity
+          && incoming().message == existing().message
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'acknowledgedBy', 'updatedAt']);
+        allow delete: if false;
+      }
+
+      // Subcollection: Family Messages
+      match /messages/{messageId} {
+        allow get: if isValidId(elderId) && isValidId(messageId) && canAccessElderData(elderId);
+        allow list: if existing().elderId == elderId && canAccessElderData(elderId);
+        allow create: if isValidId(elderId) && isValidId(messageId)
+          && canWriteElderData(elderId)
+          && isValidFamilyMessage(incoming(), elderId)
+          && incoming().senderUid == request.auth.uid
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+        allow update: if isValidId(elderId) && isValidId(messageId)
+          && canWriteElderData(elderId)
+          && isValidFamilyMessage(incoming(), elderId)
+          && incoming().elderId == existing().elderId
+          && incoming().senderUid == existing().senderUid
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly(['readByFamily', 'readByElder', 'updatedAt']);
+        allow delete: if false;
+      }
+
+      // Subcollection: Care Notifications
+      match /notifications/{notificationId} {
+        allow get: if isValidId(elderId) && isValidId(notificationId) && canAccessElderData(elderId);
+        allow list: if existing().elderId == elderId && canAccessElderData(elderId);
+        allow create: if isValidId(elderId) && isValidId(notificationId)
+          && canWriteElderData(elderId)
+          && isValidNotification(incoming(), elderId)
+          && incoming().createdBy == request.auth.uid
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+        allow update: if isValidId(elderId) && isValidId(notificationId)
+          && canWriteElderData(elderId)
+          && isValidNotification(incoming(), elderId)
+          && incoming().elderId == existing().elderId
+          && incoming().createdBy == existing().createdBy
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly(['isRead', 'updatedAt']);
+        allow delete: if isValidId(elderId) && isValidId(notificationId) && canWriteElderData(elderId);
+      }
+
+      // Subcollection: Chat History
+      match /chatHistory/{chatId} {
+        allow get: if isValidId(elderId) && isValidId(chatId) && canAccessElderData(elderId);
+        allow list: if existing().elderId == elderId && canAccessElderData(elderId);
+        allow create: if isValidId(elderId) && isValidId(chatId)
+          && canWriteElderData(elderId)
+          && isValidChatMessage(incoming(), elderId)
+          && incoming().authorUid == request.auth.uid
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+        allow update: if false;
+        allow delete: if isValidId(elderId) && isValidId(chatId) && canWriteElderData(elderId);
+      }
+
+      // Subcollection: Agent Tasks (Orchestrator Execution State)
+      match /agentTasks/{taskId} {
+        allow get: if isValidId(elderId) && isValidId(taskId) && canAccessElderData(elderId);
+        allow list: if existing().elderId == elderId && canAccessElderData(elderId);
+        allow create: if isValidId(elderId) && isValidId(taskId)
+          && canWriteElderData(elderId)
+          && isValidAgentTask(incoming(), elderId)
+          && incoming().createdBy == request.auth.uid
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+        allow update: if isValidId(elderId) && isValidId(taskId)
+          && canWriteElderData(elderId)
+          && isValidAgentTask(incoming(), elderId)
+          && existing().status != 'completed'
+          && existing().status != 'failed'
+          && incoming().elderId == existing().elderId
+          && incoming().createdBy == existing().createdBy
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'status', 'currentStep', 'involvedAgents', 'toolCallSummaries',
+            'handoffSummaries', 'resultSummary', 'errorMessage', 'updatedAt'
+          ]);
+        allow delete: if false;
+      }
+
+      // Subcollection: Agent Approvals (Human-in-the-Loop Confirmation Gates)
+      match /agentApprovals/{approvalId} {
+        allow get: if isValidId(elderId) && isValidId(approvalId) && canAccessElderData(elderId);
+        allow list: if existing().elderId == elderId && canAccessElderData(elderId);
+        allow create: if isValidId(elderId) && isValidId(approvalId)
+          && canWriteElderData(elderId)
+          && isValidAgentApproval(incoming(), elderId)
+          && incoming().createdBy == request.auth.uid
+          && incoming().status == 'pending'
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+        allow update: if isValidId(elderId) && isValidId(approvalId)
+          && canWriteElderData(elderId)
+          && isValidAgentApproval(incoming(), elderId)
+          && existing().status != 'rejected'
+          && existing().status != 'executed'
+          && incoming().elderId == existing().elderId
+          && incoming().taskId == existing().taskId
+          && incoming().agentId == existing().agentId
+          && incoming().toolName == existing().toolName
+          && incoming().createdBy == existing().createdBy
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'status', 'decidedBy', 'executionNote', 'updatedAt'
+          ]);
+        allow delete: if false;
+      }
+
+      // Subcollection: Caregiver Tasks (Coordinated by Agent E)
+      match /caregiverTasks/{careTaskId} {
+        allow get: if isValidId(elderId) && isValidId(careTaskId) && canAccessElderData(elderId);
+        allow list: if existing().elderId == elderId && canAccessElderData(elderId);
+        allow create: if isValidId(elderId) && isValidId(careTaskId)
+          && canWriteElderData(elderId)
+          && isValidCaregiverTask(incoming(), elderId)
+          && incoming().createdBy == request.auth.uid
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+        allow update: if isValidId(elderId) && isValidId(careTaskId)
+          && canWriteElderData(elderId)
+          && isValidCaregiverTask(incoming(), elderId)
+          && existing().status != 'completed'
+          && incoming().elderId == existing().elderId
+          && incoming().createdBy == existing().createdBy
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'status', 'assignedTo', 'description', 'updatedAt'
+          ]);
+        allow delete: if false;
+      }
+
+      // Subcollection: Audit Logs (Immutable Agent Execution & Security Trail)
+      match /auditLogs/{logId} {
+        allow get: if isValidId(elderId) && isValidId(logId) && canAccessElderData(elderId);
+        allow list: if existing().elderId == elderId && canAccessElderData(elderId);
+        allow create: if isValidId(elderId) && isValidId(logId)
+          && canWriteElderData(elderId)
+          && isValidAuditLog(incoming(), elderId)
+          && incoming().actorUid == request.auth.uid
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+        allow update: if false;
+        allow delete: if false;
+      }
+    }
+  }
+}

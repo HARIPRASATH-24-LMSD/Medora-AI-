@@ -1,0 +1,6 @@
+{
+  "name": "MEDORA AI",
+  "description": "Cloud-synchronized Tamil and English Voice AI Elderly Care Platform with medication reminders, food and hydration tracking, vitals monitoring, family care linking, and emergency alerts.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
